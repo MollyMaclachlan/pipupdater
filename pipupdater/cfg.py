@@ -153,14 +153,8 @@ def deep_update(source: Any, target: Any) -> Any:
     instead performs a merge, delving into tables and lists and preserving user settings for
     existing keys.
 
-    This method does not support importing new comments in the following scenarios:
-    - Comments in top level whitespace, detached from any key.
-    - Comments attached to new keys added to existing tables.
-
-    This is because tomlkit refuses to import comments in those scenarios, for whatever reason.
-    Comments attached to keys in new tables *will* be imported, however comments direclty preceeding
-    the table itself will not be. I might look into writing a TOML parser that's actually functional
-    if I have the time.
+    Import new options with their leading and inline comments. Existing options keep the user's
+    own comments and formatting.
 
     This method is based on the algorithm written by contributor frostming on the tomlkit GitHub
     repository (https://github.com/python-poetry/tomlkit/issues/255#issuecomment-1407551898). My
@@ -170,21 +164,62 @@ def deep_update(source: Any, target: Any) -> Any:
     :param target: the document being updated
     :returns: the updated document
     """
-    for key, value in source.items():
-        if isinstance(value, Mapping) and value:
-            if target.get(key) is not None:
-                deep_update(value, target.get(key))
-            else:
-                target[key] = source[key]
-        elif isinstance(value, tomlkit.items.Array):
-            target[key] = deep_update_array(value, target.get(key))
-        else:
-            if hasattr(target, 'keys'):
-                if key not in target.keys():
-                    target[key] = source[key]
-            else:
-                target[key] = source[key]
+    original = target.as_string()
+    trailing = _merge_config(source, target)
+    updated = target.as_string()
+    if isinstance(source, TOMLDocument) and original != updated:
+        # A preamble separated by a blank line belongs to the file, not its first option.
+        preamble = ""
+        for key, value in source.body:
+            if key is not None:
+                break
+            preamble += value.as_string()
+            if isinstance(value, tomlkit.items.Whitespace):
+                if preamble.strip() not in updated:
+                    updated = preamble + updated
+                break
+        if trailing.strip() not in updated:
+            updated += ("" if updated.endswith("\n") else "\n") + trailing
+        # Validate the merged document before import_new_config opens the user's file for writing.
+        return tomlkit.loads(updated)
     return target
+
+
+def _merge_config(source: Any, target: Any, destination: Any = None) -> str:
+    # Unlike items(), body exposes comments, whitespace and the original TOML boolean items.
+    body = source.body if isinstance(source, TOMLDocument) else source.value.body
+    if destination is None:
+        destination = target
+    leading = ""
+    for key, value in body:
+        if key is None:
+            leading += value.as_string()
+            continue
+
+        if key.key not in target:
+            # Keep the comments with the item even when tomlkit moves it before a table.
+            item = copy.deepcopy(value)
+            if item.is_table() and target and leading and not leading.startswith("\n"):
+                leading = "\n" + leading
+            if not isinstance(target, tomlkit.items.InlineTable):
+                item.trivia.indent = leading + item.trivia.indent
+            destination[key] = item
+        elif isinstance(value, Mapping):
+            # Older tomlkit versions can create a duplicate [section] when [section.child]
+            # comes first. Read from the whole mapping, but write to the explicit table.
+            section = None
+            if isinstance(target, TOMLDocument):
+                for name, table in target.body:
+                    if name == key and table.is_table() and not table.is_super_table():
+                        section = table
+                        break
+            # tomlkit puts comments before a table at the end of the previous table.
+            leading = _merge_config(value, target[key.key], section)
+            continue
+        elif isinstance(value, tomlkit.items.Array):
+            deep_update_array(value, target[key.key])
+        leading = ""
+    return leading
 
 
 def deep_update_array(
